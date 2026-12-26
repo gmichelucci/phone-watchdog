@@ -30,7 +30,7 @@ object WatchdogNarrator {
     private fun fullDate(timeMs: Long): String =
         SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(timeMs))
 
-    fun shouldTriggerMotion(magnitude: Float, threshold: Float = 2.2f): Boolean =
+    fun shouldTriggerMotion(magnitude: Float, threshold: Float = 1.4f): Boolean =
         magnitude >= threshold
 
     fun canTakePhoto(nowMs: Long, lastPhotoMs: Long, cooldownSeconds: Int): Boolean {
@@ -39,7 +39,7 @@ object WatchdogNarrator {
     }
 
     fun describeStart(timeMs: Long, cameraLabel: String): String =
-        "👁️ [${fullDate(timeMs)}] Monitoramento iniciado ($cameraLabel). Aguardando movimento físico ou interação com a tela..."
+        "👁️ [${fullDate(timeMs)}] Monitoramento iniciado ($cameraLabel). Aguardando movimento, tela ou toques em outros apps..."
 
     fun describeMotion(timeMs: Long, wokeFromIdle: Boolean): String =
         if (wokeFromIdle) {
@@ -54,6 +54,26 @@ object WatchdogNarrator {
     fun describeUnlocked(timeMs: Long): String =
         "⚠️ [${hhmmss(timeMs)}] O celular foi desbloqueado!"
 
+    fun describeAppOpened(timeMs: Long, appName: String): String =
+        "• [${hhmmss(timeMs)}] Abriu ou alternou para \"$appName\"."
+
+    fun describeClick(timeMs: Long, appName: String, detail: String): String =
+        if (detail.isNotEmpty()) {
+            "• [${hhmmss(timeMs)}] Tocou em \"$detail\" no $appName."
+        } else {
+            "• [${hhmmss(timeMs)}] Tocou na tela dentro do $appName."
+        }
+
+    fun describeScroll(timeMs: Long, appName: String): String =
+        "• [${hhmmss(timeMs)}] Rolou a tela para ver mais conteúdo no $appName."
+
+    fun describeTyping(timeMs: Long, appName: String, text: String, isPassword: Boolean): String =
+        when {
+            isPassword -> "• [${hhmmss(timeMs)}] Digitou em um campo de senha no $appName (conteúdo protegido)."
+            text.isNotEmpty() -> "• [${hhmmss(timeMs)}] Digitou \"$text\" no $appName."
+            else -> "• [${hhmmss(timeMs)}] Digitou algo no $appName."
+        }
+
     fun describePhoto(timeMs: Long, fileName: String): String =
         "📸 [${hhmmss(timeMs)}] Foto capturada pela câmera ($fileName)."
 
@@ -64,7 +84,8 @@ object WatchdogNarrator {
         totalPhotos: Int,
         firstActivityMs: Long?,
         lastActivityMs: Long?,
-        triggersSeen: List<String>
+        triggersSeen: List<String>,
+        appsSeen: List<String> = emptyList()
     ): String {
         val startFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault()).format(Date(startedAtMs))
         val endFmt = hhmmss(endedAtMs)
@@ -72,13 +93,16 @@ object WatchdogNarrator {
         sb.appendLine("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         sb.appendLine("🧠 Resumo do monitoramento ($startFmt até $endFmt):")
         if (totalEvents == 0) {
-            sb.appendLine("   Nenhuma movimentação ou desbloqueio foi detectado nesse período.")
+            sb.appendLine("   Nenhuma movimentação, toque ou desbloqueio foi detectado nesse período.")
         } else {
             val firstStr = hhmmss(firstActivityMs ?: startedAtMs)
             val lastStr = hhmmss(lastActivityMs ?: endedAtMs)
             sb.appendLine("   Foram detectados $totalEvents evento(s) e $totalPhotos foto(s) capturada(s) entre $firstStr e $lastStr.")
             if (triggersSeen.isNotEmpty()) {
                 sb.appendLine("   • Gatilhos registrados: ${triggersSeen.joinToString(", ")}.")
+            }
+            if (appsSeen.isNotEmpty()) {
+                sb.appendLine("   • Apps acessados: ${appsSeen.joinToString(", ")}.")
             }
         }
         sb.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")

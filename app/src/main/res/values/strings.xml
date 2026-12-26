@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Permite ao Phone Watchdog detectar toques, rolagem, digitação e abertura de outros aplicativos em segundo plano somente quando você ativar o monitoramento.</string>
+</resources>

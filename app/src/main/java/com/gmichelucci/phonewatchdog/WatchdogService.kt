@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -15,25 +16,19 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.LifecycleService
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
-class WatchdogService : LifecycleService(), SensorEventListener {
+class WatchdogService : Service(), SensorEventListener {
 
     companion object {
         const val ACTION_START = "com.gmichelucci.phonewatchdog.START"
@@ -43,18 +38,24 @@ class WatchdogService : LifecycleService(), SensorEventListener {
 
         private const val CHANNEL_ID = "phone_watchdog_channel"
         private const val NOTIF_ID = 1001
-        private const val MOTION_THRESHOLD = 2.2f
+        private const val MOTION_THRESHOLD = 1.4f
         private const val MOTION_LOG_COOLDOWN_MS = 6000L
         private const val IDLE_GAP_MS = 20_000L
+
+        @Volatile
+        private var activeInstance: WatchdogService? = null
+
+        fun onAccessibilityTrigger(kind: String, appName: String, detail: String, isPassword: Boolean) {
+            activeInstance?.handleAccessibilityEvent(kind, appName, detail, isPassword)
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var cameraExecutor: ExecutorService
     private lateinit var sensorManager: SensorManager
+    private lateinit var powerManager: PowerManager
+    private lateinit var cameraCapture: BackgroundCameraCapture
 
     private var wakeLock: PowerManager.WakeLock? = null
-    private var cameraProvider: ProcessCameraProvider? = null
-    private var imageCapture: ImageCapture? = null
     private var activeCameraLabel = "Câmera frontal"
 
     private var isArmed = false
@@ -73,6 +74,7 @@ class WatchdogService : LifecycleService(), SensorEventListener {
     private var lastMotionLogMs = 0L
     private var lastPhotoMs = 0L
     private val triggersSeen = LinkedHashSet<String>()
+    private val appsSeen = LinkedHashSet<String>()
     private val isCapturing = AtomicBoolean(false)
     private var receiverRegistered = false
 
@@ -82,12 +84,13 @@ class WatchdogService : LifecycleService(), SensorEventListener {
             val now = System.currentTimeMillis()
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> {
-                    recordEvent(now, "Tela acesa", WatchdogNarrator.describeScreenOn(now))
-                    triggerPhotoCapture(now)
+                    recordEvent(now, "Tela acesa", null, WatchdogNarrator.describeScreenOn(now))
+                    // Pequeno atraso de 350ms evita conflito com desbloqueio facial logo ao acender a tela
+                    handler.postDelayed({ triggerPhotoCapture(System.currentTimeMillis(), allowRetry = true) }, 350L)
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    recordEvent(now, "Desbloqueio do aparelho", WatchdogNarrator.describeUnlocked(now))
-                    triggerPhotoCapture(now)
+                    recordEvent(now, "Desbloqueio do aparelho", null, WatchdogNarrator.describeUnlocked(now))
+                    handler.postDelayed({ triggerPhotoCapture(System.currentTimeMillis(), allowRetry = true) }, 250L)
                 }
             }
         }
@@ -106,15 +109,19 @@ class WatchdogService : LifecycleService(), SensorEventListener {
         }
     }
 
+    override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onCreate() {
         super.onCreate()
-        cameraExecutor = Executors.newSingleThreadExecutor()
+        activeInstance = this
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        cameraCapture = BackgroundCameraCapture(this)
+        activeCameraLabel = cameraCapture.detectPreferredCamera()?.label ?: "Sem câmera"
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_STOP -> {
                 stopAndSummarize()
@@ -141,7 +148,6 @@ class WatchdogService : LifecycleService(), SensorEventListener {
         }
 
         acquireWakeLock()
-        bindCamera()
 
         graceRemaining = graceSeconds
         if (graceRemaining > 0) {
@@ -149,42 +155,6 @@ class WatchdogService : LifecycleService(), SensorEventListener {
         } else {
             armMonitoring()
         }
-    }
-
-    private fun bindCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            try {
-                val provider = future.get()
-                cameraProvider = provider
-
-                val selector = when {
-                    provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> {
-                        activeCameraLabel = "Câmera frontal"
-                        CameraSelector.DEFAULT_FRONT_CAMERA
-                    }
-                    provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> {
-                        activeCameraLabel = "Câmera traseira"
-                        CameraSelector.DEFAULT_BACK_CAMERA
-                    }
-                    else -> {
-                        activeCameraLabel = "Sem câmera"
-                        null
-                    }
-                }
-
-                if (selector != null) {
-                    val capture = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                        .build()
-                    provider.unbindAll()
-                    provider.bindToLifecycle(this, selector, capture)
-                    imageCapture = capture
-                }
-            } catch (e: Exception) {
-                WatchdogStore.appendLog(this, "[AVISO] Não foi possível inicializar a câmera: ${e.message}")
-            }
-        }, ContextCompat.getMainExecutor(this))
     }
 
     private fun armMonitoring() {
@@ -196,6 +166,7 @@ class WatchdogService : LifecycleService(), SensorEventListener {
         lastMotionLogMs = 0L
         lastPhotoMs = 0L
         triggersSeen.clear()
+        appsSeen.clear()
         gravityInitialized = false
         isArmed = true
 
@@ -216,17 +187,34 @@ class WatchdogService : LifecycleService(), SensorEventListener {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(screenReceiver, filter)
-            }
+            // RECEIVER_EXPORTED garante entrega dos broadcasts de tela em todos os Android 13/14/15
+            ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
             receiverRegistered = true
         }
 
         WatchdogStore.updateState(WatchdogSnapshot(WatchdogState.MONITORING, 0, activeCameraLabel))
-        updateNotification("Monitoramento ativo (movimento + tela)")
+        updateNotification("Monitoramento ativo em segundo plano")
         WatchdogStore.appendLog(this, WatchdogNarrator.describeStart(sessionStartMs, activeCameraLabel))
+    }
+
+    private fun handleAccessibilityEvent(kind: String, appName: String, detail: String, isPassword: Boolean) {
+        if (!isArmed) return
+        val now = System.currentTimeMillis()
+        val line = when (kind) {
+            "app" -> WatchdogNarrator.describeAppOpened(now, appName)
+            "click" -> WatchdogNarrator.describeClick(now, appName, detail)
+            "scroll" -> WatchdogNarrator.describeScroll(now, appName)
+            "type" -> WatchdogNarrator.describeTyping(now, appName, detail, isPassword)
+            else -> return
+        }
+        val triggerLabel = when (kind) {
+            "app" -> "Abertura de app"
+            "click" -> "Toque na tela"
+            "scroll" -> "Rolagem de tela"
+            else -> "Digitação"
+        }
+        recordEvent(now, triggerLabel, appName, line)
+        triggerPhotoCapture(now, allowRetry = false)
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -263,60 +251,59 @@ class WatchdogService : LifecycleService(), SensorEventListener {
         val wokeFromIdle = lastActivityMs == null || (now - (lastActivityMs ?: 0L)) >= IDLE_GAP_MS
         if (wokeFromIdle || (now - lastMotionLogMs) >= MOTION_LOG_COOLDOWN_MS) {
             lastMotionLogMs = now
-            recordEvent(now, "Movimento físico", WatchdogNarrator.describeMotion(now, wokeFromIdle))
+            recordEvent(now, "Movimento físico", null, WatchdogNarrator.describeMotion(now, wokeFromIdle))
         }
-        triggerPhotoCapture(now)
+        triggerPhotoCapture(now, allowRetry = false)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun recordEvent(timeMs: Long, triggerLabel: String, narrativeLine: String) {
+    private fun recordEvent(timeMs: Long, triggerLabel: String, appName: String?, narrativeLine: String) {
         sessionEvents++
         if (firstActivityMs == null) firstActivityMs = timeMs
         lastActivityMs = timeMs
         triggersSeen.add(triggerLabel)
+        if (!appName.isNullOrBlank()) appsSeen.add(appName)
         WatchdogStore.appendLog(this, narrativeLine)
     }
 
-    private fun triggerPhotoCapture(nowMs: Long) {
-        val capture = imageCapture ?: return
+    private fun triggerPhotoCapture(nowMs: Long, allowRetry: Boolean) {
+        if (!isArmed) return
         if (!WatchdogNarrator.canTakePhoto(nowMs, lastPhotoMs, cooldownSeconds)) return
         if (!isCapturing.compareAndSet(false, true)) return
 
-        lastPhotoMs = nowMs
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date(nowMs))
         val outFile = File(WatchdogStore.getPhotosDir(this), "foto_$ts.jpg")
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
 
-        capture.takePicture(
-            outputOptions,
-            cameraExecutor,
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    isCapturing.set(false)
-                    if (outFile.exists() && outFile.length() > 0L) {
-                        sessionPhotos++
-                        WatchdogStore.appendLog(
-                            this@WatchdogService,
-                            WatchdogNarrator.describePhoto(System.currentTimeMillis(), outFile.name)
-                        )
-                        WatchdogStore.notifyPhotoSaved(outFile)
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    isCapturing.set(false)
+        cameraCapture.captureSinglePhoto(
+            outFile = outFile,
+            onSuccess = { saved ->
+                lastPhotoMs = System.currentTimeMillis()
+                isCapturing.set(false)
+                if (saved.exists() && saved.length() > 0L) {
+                    sessionPhotos++
                     WatchdogStore.appendLog(
-                        this@WatchdogService,
-                        "[AVISO] Falha ao capturar foto: ${exception.message}"
+                        this,
+                        WatchdogNarrator.describePhoto(System.currentTimeMillis(), saved.name)
                     )
+                    WatchdogStore.notifyPhotoSaved(saved)
+                }
+            },
+            onError = { reason ->
+                isCapturing.set(false)
+                if (!powerManager.isInteractive) {
+                    WatchdogStore.appendLog(this, "[AVISO] Câmera aguardando a tela acender ($reason).")
+                } else if (allowRetry && isArmed) {
+                    handler.postDelayed({ triggerPhotoCapture(System.currentTimeMillis(), allowRetry = false) }, 1200L)
+                } else {
+                    WatchdogStore.appendLog(this, "[AVISO] Falha ao capturar foto: $reason")
                 }
             }
         )
     }
 
     private fun stopAndSummarize() {
-        handler.removeCallbacks(countdownRunnable)
+        handler.removeCallbacksAndMessages(null)
         val wasArmed = isArmed
         isArmed = false
 
@@ -325,9 +312,6 @@ class WatchdogService : LifecycleService(), SensorEventListener {
             try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
-
-        try { cameraProvider?.unbindAll() } catch (_: Exception) {}
-        imageCapture = null
         releaseWakeLock()
 
         if (wasArmed) {
@@ -338,7 +322,8 @@ class WatchdogService : LifecycleService(), SensorEventListener {
                 totalPhotos = sessionPhotos,
                 firstActivityMs = firstActivityMs,
                 lastActivityMs = lastActivityMs,
-                triggersSeen = triggersSeen.toList()
+                triggersSeen = triggersSeen.toList(),
+                appsSeen = appsSeen.toList()
             )
             WatchdogStore.appendLog(this, summary + "\n")
         }
@@ -349,15 +334,15 @@ class WatchdogService : LifecycleService(), SensorEventListener {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(countdownRunnable)
+        if (activeInstance === this) activeInstance = null
+        handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
         if (receiverRegistered) {
             try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
-        try { cameraProvider?.unbindAll() } catch (_: Exception) {}
         releaseWakeLock()
-        cameraExecutor.shutdownNow()
+        cameraCapture.release()
         if (WatchdogStore.snapshot.state != WatchdogState.STOPPED) {
             WatchdogStore.updateState(WatchdogSnapshot(WatchdogState.STOPPED, 0, activeCameraLabel))
         }
@@ -366,9 +351,7 @@ class WatchdogService : LifecycleService(), SensorEventListener {
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        // Mantem sensores e receiver responsivos durante a noite (maximo 12h por seguranca)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneWatchdog::MonitorLock").apply {
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneWatchdog::MonitorLock").apply {
             acquire(12 * 60 * 60 * 1000L)
         }
     }

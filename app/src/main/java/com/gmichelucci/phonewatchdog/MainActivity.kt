@@ -1,8 +1,11 @@
 package com.gmichelucci.phonewatchdog
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -12,8 +15,11 @@ import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.ExifInterface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -22,6 +28,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.accessibility.AccessibilityManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -42,6 +49,8 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
 
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
+    private lateinit var btnAccessibility: Button
+    private lateinit var btnBattery: Button
     private lateinit var edtGrace: EditText
     private lateinit var edtCooldown: EditText
     private lateinit var txtStatus: TextView
@@ -71,12 +80,14 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
-        loadExistingLog()
-        reloadGallery()
     }
 
     override fun onStart() {
         super.onStart()
+        // Sempre recarrega logs e fotos capturados enquanto o app esteve minimizado
+        loadExistingLog()
+        reloadGallery()
+        refreshPermissionButtons()
         WatchdogStore.addListener(this)
     }
 
@@ -101,7 +112,6 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
-        // Cabeçalho + Status
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#111827", 12, "#1E293B")
@@ -129,7 +139,6 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         titleRow.addView(txtStatus)
         header.addView(titleRow)
 
-        // Botões Iniciar / Encerrar
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -162,7 +171,6 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         btnRow.addView(btnStop)
         header.addView(btnRow)
 
-        // Configurações compactas (Espera + Cooldown)
         val cfgRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -179,12 +187,42 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         cfgRow.addView(edtCooldown)
         header.addView(cfgRow)
 
+        // Atalhos de permissao para segundo plano completo (Toques/Apps + Bateria sem restricao)
+        val permRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        btnAccessibility = Button(this).apply {
+            isAllCaps = false
+            textSize = 11.5f
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            setOnClickListener { openAccessibilitySettings() }
+        }
+        btnBattery = Button(this).apply {
+            isAllCaps = false
+            textSize = 11.5f
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { requestIgnoreBatteryOptimizations() }
+        }
+        permRow.addView(btnAccessibility)
+        permRow.addView(btnBattery)
+        header.addView(permRow)
+
         root.addView(header, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
-        // Card de Relatório (Log narrado)
+        // Card de Relatório
         val logCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#0F172A", 12, "#1E293B")
@@ -229,7 +267,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
             1f
         ).apply { topMargin = dp(10) })
 
-        // Card de Fotos (Preview + Galeria)
+        // Card de Fotos
         val photoCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#0F172A", 12, "#1E293B")
@@ -293,6 +331,50 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         ).apply { topMargin = dp(10) })
 
         return root
+    }
+
+    private fun isAccessibilityEnabled(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val list = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        return list.any { it.resolveInfo?.serviceInfo?.packageName == packageName }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun refreshPermissionButtons() {
+        val accOn = isAccessibilityEnabled()
+        btnAccessibility.text = if (accOn) "✓ Toques/Apps ativo" else "Ativar Toques/Apps"
+        btnAccessibility.setTextColor(Color.parseColor(if (accOn) "#4ADE80" else "#FBBF24"))
+        btnAccessibility.background = roundedBg("#1E293B", 6, if (accOn) "#166534" else "#92400E")
+
+        val batOk = isIgnoringBatteryOptimizations()
+        btnBattery.text = if (batOk) "✓ 2º plano liberado" else "Liberar 2º plano"
+        btnBattery.setTextColor(Color.parseColor(if (batOk) "#4ADE80" else "#FBBF24"))
+        btnBattery.background = roundedBg("#1E293B", 6, if (batOk) "#166534" else "#92400E")
+    }
+
+    private fun openAccessibilitySettings() {
+        Toast.makeText(
+            this,
+            "Procure \"Phone Watchdog (Toques e Apps)\" em Apps instalados e ative.",
+            Toast.LENGTH_LONG
+        ).show()
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 
     private fun makeSmallLabel(label: String): TextView = TextView(this).apply {
@@ -393,6 +475,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     }
 
     override fun onPhotoAdded(file: File) {
+        if (photoFiles.any { it.absolutePath == file.absolutePath }) return
         photoFiles.add(0, file)
         addThumbView(file, prepend = true)
         showPhoto(file)
