@@ -65,15 +65,24 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     private val photoFiles = mutableListOf<File>()
     private var selectedPhoto: File? = null
 
+    private var activePermissionDialog: AlertDialog? = null
+    private var pendingStartAfterPermissions = false
+    private var awaitingSettingsReturn = false
+    private var promptedNotificationsThisRound = false
+    private var promptedBatteryThisRound = false
+    private var promptedAccessibilityThisRound = false
+    private var launchCheckDone = false
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        refreshPermissionButtons()
         val camGranted = results[Manifest.permission.CAMERA] == true ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (camGranted) {
-            launchWatchdogService()
+            continuePermissionFlow()
         } else {
-            Toast.makeText(this, "Permissão de câmera é obrigatória para tirar fotos.", Toast.LENGTH_LONG).show()
+            showCameraDeniedDialog()
         }
     }
 
@@ -91,9 +100,33 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         WatchdogStore.addListener(this)
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionButtons()
+
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            continuePermissionFlow()
+            return
+        }
+
+        if (!launchCheckDone) {
+            launchCheckDone = true
+            if (hasMissingPermissions()) {
+                startPermissionFlow(autoStart = false)
+            }
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         WatchdogStore.removeListener(this)
+    }
+
+    override fun onDestroy() {
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = null
+        super.onDestroy()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -356,6 +389,13 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         btnBattery.background = roundedBg("#1E293B", 6, if (batOk) "#166534" else "#92400E")
     }
 
+    private fun openAppDetailsSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        startActivity(intent)
+    }
+
     private fun openAccessibilitySettings() {
         Toast.makeText(
             this,
@@ -375,6 +415,114 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasMissingPermissions(): Boolean =
+        !hasCameraPermission() ||
+            !hasNotificationPermission() ||
+            !isIgnoringBatteryOptimizations() ||
+            !isAccessibilityEnabled()
+
+    private fun startPermissionFlow(autoStart: Boolean) {
+        pendingStartAfterPermissions = autoStart
+        promptedNotificationsThisRound = false
+        promptedBatteryThisRound = false
+        promptedAccessibilityThisRound = false
+        continuePermissionFlow()
+    }
+
+    private fun continuePermissionFlow() {
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = null
+
+        // 1. Permissões de runtime: Câmera + Notificações (Android 13+)
+        val runtimeNeeded = mutableListOf<String>()
+        if (!hasCameraPermission()) runtimeNeeded.add(Manifest.permission.CAMERA)
+        if (!hasNotificationPermission() && !promptedNotificationsThisRound && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            promptedNotificationsThisRound = true
+            runtimeNeeded.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (runtimeNeeded.isNotEmpty()) {
+            permissionLauncher.launch(runtimeNeeded.toTypedArray())
+            return
+        }
+
+        // 2. Permissão de 2º plano sem restrição de bateria
+        if (!isIgnoringBatteryOptimizations() && !promptedBatteryThisRound) {
+            promptedBatteryThisRound = true
+            activePermissionDialog = AlertDialog.Builder(this)
+                .setTitle("Permitir execução em 2º plano")
+                .setMessage("Para o Phone Watchdog continuar tirando fotos com o app minimizado ou a tela apagada, libere o uso de bateria sem restrições.")
+                .setPositiveButton("Permitir") { _, _ ->
+                    awaitingSettingsReturn = true
+                    requestIgnoreBatteryOptimizations()
+                }
+                .setNegativeButton("Pular") { _, _ -> continuePermissionFlow() }
+                .setOnCancelListener { continuePermissionFlow() }
+                .show()
+            return
+        }
+
+        // 3. Permissão de Acessibilidade (toques, digitação e abertura de outros apps)
+        if (!isAccessibilityEnabled() && !promptedAccessibilityThisRound) {
+            val skipLabel = if (pendingStartAfterPermissions) "Iniciar mesmo assim" else "Agora não"
+            activePermissionDialog = AlertDialog.Builder(this)
+                .setTitle("Ativar detecção de Toques e Apps")
+                .setMessage(
+                    "Ative \"Phone Watchdog (Toques e Apps)\" em Acessibilidade para detectar cliques e abertura de outros apps mesmo com o celular parado.\n\n" +
+                        "Dica Android 13+: se a opção aparecer bloqueada como \"Configuração restrita\", toque em \"Info do app\" abaixo → menu ⋮ (topo direito) → Permitir configurações restritas."
+                )
+                .setPositiveButton("Ativar agora") { _, _ ->
+                    promptedAccessibilityThisRound = true
+                    awaitingSettingsReturn = true
+                    openAccessibilitySettings()
+                }
+                .setNeutralButton("Info do app") { _, _ ->
+                    // Não marca como pulado para reexibir o convite de Acessibilidade ao voltar
+                    awaitingSettingsReturn = true
+                    openAppDetailsSettings()
+                }
+                .setNegativeButton(skipLabel) { _, _ ->
+                    promptedAccessibilityThisRound = true
+                    continuePermissionFlow()
+                }
+                .setOnCancelListener {
+                    promptedAccessibilityThisRound = true
+                    pendingStartAfterPermissions = false
+                }
+                .show()
+            return
+        }
+
+        // 4. Todas verificadas: inicia monitoramento se veio do botão Iniciar
+        if (pendingStartAfterPermissions && hasCameraPermission()) {
+            pendingStartAfterPermissions = false
+            launchWatchdogService()
+        } else {
+            pendingStartAfterPermissions = false
+        }
+    }
+
+    private fun showCameraDeniedDialog() {
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = AlertDialog.Builder(this)
+            .setTitle("Permissão de Câmera necessária")
+            .setMessage("Sem a permissão da câmera, o Phone Watchdog não consegue fotografar quem mexer no celular. Ative a câmera nas configurações do app.")
+            .setPositiveButton("Abrir configurações") { _, _ ->
+                awaitingSettingsReturn = true
+                openAppDetailsSettings()
+            }
+            .setNegativeButton("Cancelar") { _, _ ->
+                pendingStartAfterPermissions = false
+            }
+            .show()
     }
 
     private fun makeSmallLabel(label: String): TextView = TextView(this).apply {
@@ -410,20 +558,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     }
 
     private fun onStartClicked() {
-        val needed = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.CAMERA)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
-        } else {
-            launchWatchdogService()
-        }
+        startPermissionFlow(autoStart = true)
     }
 
     private fun launchWatchdogService() {

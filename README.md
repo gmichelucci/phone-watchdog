@@ -19,10 +19,8 @@
 
 ## 📲 Como instalar e ativar 100% em segundo plano
 
-1. Baixe **`phone-watchdog-v1.1.0.apk`** na aba [**Releases**](https://github.com/gmichelucci/phone-watchdog/releases/latest) e instale no Android.
-2. Abra o **Phone Watchdog** e toque nos dois atalhos no topo:
-   - **Liberar 2º plano** (remove restrição de bateria para o sistema não encerrar o serviço).
-   - **Ativar Toques/Apps** → em *Apps instalados*, ative **Phone Watchdog (Toques e Apps)**. *(No Android 13/14/15, se aparecer "Configuração restrita", abra **Informações do app** → menu **⋮** no canto superior direito → **Permitir configurações restritas** e volte para ativar.)*
+1. Baixe **`phone-watchdog-v1.2.0.apk`** na aba [**Releases**](https://github.com/gmichelucci/phone-watchdog/releases/latest) e instale no Android.
+2. Ao abrir o **Phone Watchdog** pela primeira vez (e sempre que tocar em **▶ Iniciar** caso alguma permissão tenha sido desativada depois), o próprio app guia você passo a passo para liberar **Câmera**, **Notificações**, **2º plano (Bateria)** e **Acessibilidade (Toques/Apps)** — incluindo um botão direto para **Info do app** caso o Android 13+ mostre *"Configuração restrita"*.
 3. Toque em **▶ Iniciar**, aguarde a contagem e pode minimizar o app ou desligar a tela normalmente.
 
 ## 🛠️ Como compilar localmente
