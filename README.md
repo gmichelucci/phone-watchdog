@@ -21,6 +21,13 @@
 2. Abra o arquivo baixado para instalar *(se o Android avisar sobre desenvolvedor não verificado fora da Play Store, toque em **Mais detalhes → Instalar assim mesmo**; caso já tenha uma versão `debug` antiga instalada, desinstale-a antes por causa da nova assinatura Release)*.
 3. Abra o **Phone Watchdog**: o próprio app conduz você pelas permissões de **Câmera**, **Notificações**, **Senha errada**, **Apps abertos** e **2º plano**, e volta a pedir se alguma for desativada depois.
 
+> ### ⚠️ Android 13/14/15 — "Controlada pelas configurações restritas" em *Acessar dados de uso*
+> Como o APK é instalado fora da Play Store, o Android bloqueia inicialmente a chave de **Acessar dados de uso**. Para liberar em 10 segundos:
+> 1. Segure o ícone do **Phone Watchdog** na tela inicial e toque em **`i`** (*Informações do app*) — ou vá em **Configurações → Aplicativos → Phone Watchdog**.
+> 2. Toque nos **3 pontinhos (`⋮`)** no canto superior direito.
+> 3. Selecione **"Permitir configurações restritas"** e confirme com sua digital/PIN.
+> 4. Volte ao **Phone Watchdog**, toque em **`Apps abertos`** e ative **"Autorizar permissão"**.
+
 ## 🛠️ Como compilar localmente
 
 Requisitos: **JDK 17** e **Android SDK (API 35 / build-tools 34.0.0)**.
