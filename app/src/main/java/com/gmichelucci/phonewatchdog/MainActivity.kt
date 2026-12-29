@@ -1,10 +1,10 @@
 package com.gmichelucci.phonewatchdog
 
 import android.Manifest
-import android.accessibilityservice.AccessibilityServiceInfo
-import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -28,7 +28,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
-import android.view.accessibility.AccessibilityManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -49,7 +48,8 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
 
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
-    private lateinit var btnAccessibility: Button
+    private lateinit var btnAdmin: Button
+    private lateinit var btnUsage: Button
     private lateinit var btnBattery: Button
     private lateinit var edtGrace: EditText
     private lateinit var edtCooldown: EditText
@@ -61,6 +61,9 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     private lateinit var txtPhotoInfo: TextView
     private lateinit var galleryRow: LinearLayout
 
+    private lateinit var devicePolicyManager: DevicePolicyManager
+    private lateinit var adminComponent: ComponentName
+
     private val logBuilder = SpannableStringBuilder()
     private val photoFiles = mutableListOf<File>()
     private var selectedPhoto: File? = null
@@ -69,16 +72,16 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     private var pendingStartAfterPermissions = false
     private var awaitingSettingsReturn = false
     private var promptedNotificationsThisRound = false
+    private var promptedAdminThisRound = false
+    private var promptedUsageThisRound = false
     private var promptedBatteryThisRound = false
-    private var promptedAccessibilityThisRound = false
     private var launchCheckDone = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         refreshPermissionButtons()
-        val camGranted = results[Manifest.permission.CAMERA] == true ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val camGranted = results[Manifest.permission.CAMERA] == true || hasCameraPermission()
         if (camGranted) {
             continuePermissionFlow()
         } else {
@@ -88,12 +91,13 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        devicePolicyManager = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        adminComponent = ComponentName(this, WatchdogDeviceAdminReceiver::class.java)
         setContentView(buildUi())
     }
 
     override fun onStart() {
         super.onStart()
-        // Sempre recarrega logs e fotos capturados enquanto o app esteve minimizado
         loadExistingLog()
         reloadGallery()
         refreshPermissionButtons()
@@ -187,7 +191,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
             typeface = Typeface.DEFAULT_BOLD
             background = roundedBg("#16A34A", 8)
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) }
-            setOnClickListener { onStartClicked() }
+            setOnClickListener { startPermissionFlow(autoStart = true) }
         }
         btnStop = Button(this).apply {
             text = "■  Encerrar"
@@ -220,7 +224,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         cfgRow.addView(edtCooldown)
         header.addView(cfgRow)
 
-        // Atalhos de permissao para segundo plano completo (Toques/Apps + Bateria sem restricao)
+        // Atalhos de status das 3 permissoes de protecao completa
         val permRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -228,25 +232,13 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
         }
-        btnAccessibility = Button(this).apply {
-            isAllCaps = false
-            textSize = 11.5f
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-            setOnClickListener { openAccessibilitySettings() }
-        }
-        btnBattery = Button(this).apply {
-            isAllCaps = false
-            textSize = 11.5f
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { requestIgnoreBatteryOptimizations() }
-        }
-        permRow.addView(btnAccessibility)
+        btnAdmin = makePermPill { openDeviceAdminPrompt() }
+        btnUsage = makePermPill { openUsageAccessSettings() }
+        btnBattery = makePermPill { openBatterySettings() }
+        (btnAdmin.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(5)
+        (btnUsage.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(5)
+        permRow.addView(btnAdmin)
+        permRow.addView(btnUsage)
         permRow.addView(btnBattery)
         header.addView(permRow)
 
@@ -366,55 +358,27 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         return root
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val list = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-        return list.any { it.resolveInfo?.serviceInfo?.packageName == packageName }
+    private fun makePermPill(onClick: () -> Unit): Button = Button(this).apply {
+        isAllCaps = false
+        textSize = 10.5f
+        minHeight = 0
+        minimumHeight = 0
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        setOnClickListener { onClick() }
     }
+
+    private fun isDeviceAdminEnabled(): Boolean =
+        devicePolicyManager.isAdminActive(adminComponent)
+
+    private fun isUsageAccessEnabled(): Boolean =
+        WatchdogService.hasUsageStatsAccess(this)
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         return pm.isIgnoringBatteryOptimizations(packageName)
-    }
-
-    private fun refreshPermissionButtons() {
-        val accOn = isAccessibilityEnabled()
-        btnAccessibility.text = if (accOn) "✓ Toques/Apps ativo" else "Ativar Toques/Apps"
-        btnAccessibility.setTextColor(Color.parseColor(if (accOn) "#4ADE80" else "#FBBF24"))
-        btnAccessibility.background = roundedBg("#1E293B", 6, if (accOn) "#166534" else "#92400E")
-
-        val batOk = isIgnoringBatteryOptimizations()
-        btnBattery.text = if (batOk) "✓ 2º plano liberado" else "Liberar 2º plano"
-        btnBattery.setTextColor(Color.parseColor(if (batOk) "#4ADE80" else "#FBBF24"))
-        btnBattery.background = roundedBg("#1E293B", 6, if (batOk) "#166534" else "#92400E")
-    }
-
-    private fun openAppDetailsSettings() {
-        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.parse("package:$packageName")
-        }
-        startActivity(intent)
-    }
-
-    private fun openAccessibilitySettings() {
-        Toast.makeText(
-            this,
-            "Procure \"Phone Watchdog (Toques e Apps)\" em Apps instalados e ative.",
-            Toast.LENGTH_LONG
-        ).show()
-        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun requestIgnoreBatteryOptimizations() {
-        try {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
     }
 
     private fun hasCameraPermission(): Boolean =
@@ -427,14 +391,73 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     private fun hasMissingPermissions(): Boolean =
         !hasCameraPermission() ||
             !hasNotificationPermission() ||
-            !isIgnoringBatteryOptimizations() ||
-            !isAccessibilityEnabled()
+            !isDeviceAdminEnabled() ||
+            !isUsageAccessEnabled() ||
+            !isIgnoringBatteryOptimizations()
+
+    private fun stylePill(btn: Button, ok: Boolean, okLabel: String, pendingLabel: String) {
+        btn.text = if (ok) "✓ $okLabel" else pendingLabel
+        btn.setTextColor(Color.parseColor(if (ok) "#4ADE80" else "#FBBF24"))
+        btn.background = roundedBg("#1E293B", 6, if (ok) "#166534" else "#92400E")
+    }
+
+    private fun refreshPermissionButtons() {
+        stylePill(btnAdmin, isDeviceAdminEnabled(), "Senha", "Senha errada")
+        stylePill(btnUsage, isUsageAccessEnabled(), "Apps", "Apps abertos")
+        stylePill(btnBattery, isIgnoringBatteryOptimizations(), "2º plano", "2º plano")
+    }
+
+    private fun openAppDetailsSettings() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        })
+    }
+
+    private fun openDeviceAdminPrompt() {
+        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+            putExtra(
+                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Permite detectar tentativas de senha ou PIN incorreto na tela de bloqueio e fotografar automaticamente."
+            )
+        }
+        startActivity(intent)
+    }
+
+    private fun openUsageAccessSettings() {
+        Toast.makeText(
+            this,
+            "Selecione \"Phone Watchdog\" e ative \"Permitir acesso de uso\".",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            })
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }
+    }
+
+    private fun openBatterySettings() {
+        Toast.makeText(
+            this,
+            "Em Bateria, selecione \"Sem restrições\" para manter o monitoramento em 2º plano.",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Exception) {
+            openAppDetailsSettings()
+        }
+    }
 
     private fun startPermissionFlow(autoStart: Boolean) {
         pendingStartAfterPermissions = autoStart
         promptedNotificationsThisRound = false
+        promptedAdminThisRound = false
+        promptedUsageThisRound = false
         promptedBatteryThisRound = false
-        promptedAccessibilityThisRound = false
         continuePermissionFlow()
     }
 
@@ -442,7 +465,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         activePermissionDialog?.dismiss()
         activePermissionDialog = null
 
-        // 1. Permissões de runtime: Câmera + Notificações (Android 13+)
+        // 1. Runtime: Câmera + Notificações (Android 13+)
         val runtimeNeeded = mutableListOf<String>()
         if (!hasCameraPermission()) runtimeNeeded.add(Manifest.permission.CAMERA)
         if (!hasNotificationPermission() && !promptedNotificationsThisRound && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -454,15 +477,15 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
             return
         }
 
-        // 2. Permissão de 2º plano sem restrição de bateria
-        if (!isIgnoringBatteryOptimizations() && !promptedBatteryThisRound) {
-            promptedBatteryThisRound = true
+        // 2. DeviceAdmin (detecção de senha/PIN errado na tela de bloqueio)
+        if (!isDeviceAdminEnabled() && !promptedAdminThisRound) {
+            promptedAdminThisRound = true
             activePermissionDialog = AlertDialog.Builder(this)
-                .setTitle("Permitir execução em 2º plano")
-                .setMessage("Para o Phone Watchdog continuar tirando fotos com o app minimizado ou a tela apagada, libere o uso de bateria sem restrições.")
-                .setPositiveButton("Permitir") { _, _ ->
+                .setTitle("Detectar senha errada")
+                .setMessage("Ative a proteção de desbloqueio para o Phone Watchdog fotografar automaticamente se alguém errar sua senha ou PIN.")
+                .setPositiveButton("Ativar") { _, _ ->
                     awaitingSettingsReturn = true
-                    requestIgnoreBatteryOptimizations()
+                    openDeviceAdminPrompt()
                 }
                 .setNegativeButton("Pular") { _, _ -> continuePermissionFlow() }
                 .setOnCancelListener { continuePermissionFlow() }
@@ -470,38 +493,40 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
             return
         }
 
-        // 3. Permissão de Acessibilidade (toques, digitação e abertura de outros apps)
-        if (!isAccessibilityEnabled() && !promptedAccessibilityThisRound) {
-            val skipLabel = if (pendingStartAfterPermissions) "Iniciar mesmo assim" else "Agora não"
+        // 3. UsageStats (registrar quais apps foram abertos mesmo com o celular parado)
+        if (!isUsageAccessEnabled() && !promptedUsageThisRound) {
+            promptedUsageThisRound = true
             activePermissionDialog = AlertDialog.Builder(this)
-                .setTitle("Ativar detecção de Toques e Apps")
-                .setMessage(
-                    "Ative \"Phone Watchdog (Toques e Apps)\" em Acessibilidade para detectar cliques e abertura de outros apps mesmo com o celular parado.\n\n" +
-                        "Dica Android 13+: se a opção aparecer bloqueada como \"Configuração restrita\", toque em \"Info do app\" abaixo → menu ⋮ (topo direito) → Permitir configurações restritas."
-                )
-                .setPositiveButton("Ativar agora") { _, _ ->
-                    promptedAccessibilityThisRound = true
+                .setTitle("Detectar aplicativos abertos")
+                .setMessage("Conceda \"Acesso a dados de uso\" para registrar quais apps (WhatsApp, Instagram, Galeria...) foram abertos mesmo com o celular parado na mesa.")
+                .setPositiveButton("Ativar") { _, _ ->
                     awaitingSettingsReturn = true
-                    openAccessibilitySettings()
+                    openUsageAccessSettings()
                 }
-                .setNeutralButton("Info do app") { _, _ ->
-                    // Não marca como pulado para reexibir o convite de Acessibilidade ao voltar
-                    awaitingSettingsReturn = true
-                    openAppDetailsSettings()
-                }
-                .setNegativeButton(skipLabel) { _, _ ->
-                    promptedAccessibilityThisRound = true
-                    continuePermissionFlow()
-                }
-                .setOnCancelListener {
-                    promptedAccessibilityThisRound = true
-                    pendingStartAfterPermissions = false
-                }
+                .setNegativeButton("Pular") { _, _ -> continuePermissionFlow() }
+                .setOnCancelListener { continuePermissionFlow() }
                 .show()
             return
         }
 
-        // 4. Todas verificadas: inicia monitoramento se veio do botão Iniciar
+        // 4. Bateria sem restrições (evita que Xiaomi/Samsung pausem o serviço de madrugada)
+        if (!isIgnoringBatteryOptimizations() && !promptedBatteryThisRound) {
+            promptedBatteryThisRound = true
+            val skipLabel = if (pendingStartAfterPermissions) "Iniciar agora" else "Pular"
+            activePermissionDialog = AlertDialog.Builder(this)
+                .setTitle("Manter ativo em 2º plano")
+                .setMessage("Defina o Phone Watchdog como \"Sem restrições\" de bateria para garantir que o Android não pause a proteção durante a noite.")
+                .setPositiveButton("Configurar") { _, _ ->
+                    awaitingSettingsReturn = true
+                    openBatterySettings()
+                }
+                .setNegativeButton(skipLabel) { _, _ -> continuePermissionFlow() }
+                .setOnCancelListener { continuePermissionFlow() }
+                .show()
+            return
+        }
+
+        // 5. Inicia monitoramento se veio do botão Iniciar
         if (pendingStartAfterPermissions && hasCameraPermission()) {
             pendingStartAfterPermissions = false
             launchWatchdogService()
@@ -555,10 +580,6 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
         minimumWidth = 0
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28))
         setOnClickListener { onClick() }
-    }
-
-    private fun onStartClicked() {
-        startPermissionFlow(autoStart = true)
     }
 
     private fun launchWatchdogService() {
@@ -618,6 +639,7 @@ class MainActivity : AppCompatActivity(), WatchdogStore.Listener {
     }
 
     private fun pickLineColor(line: String): Int = when {
+        line.startsWith("🚨") -> Color.parseColor("#F87171")
         line.startsWith("⚠️") -> Color.parseColor("#FBBF24")
         line.startsWith("📸") -> Color.parseColor("#38BDF8")
         line.startsWith("🧠") || line.startsWith("━━") || line.startsWith("   ") -> Color.parseColor("#4ADE80")

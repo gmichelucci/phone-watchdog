@@ -1,14 +1,18 @@
 package com.gmichelucci.phonewatchdog
 
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -19,6 +23,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -41,23 +46,41 @@ class WatchdogService : Service(), SensorEventListener {
         private const val MOTION_THRESHOLD = 1.4f
         private const val MOTION_LOG_COOLDOWN_MS = 6000L
         private const val IDLE_GAP_MS = 20_000L
+        private const val USAGE_POLL_MS = 2000L
 
         @Volatile
         private var activeInstance: WatchdogService? = null
 
-        fun onAccessibilityTrigger(kind: String, appName: String, detail: String, isPassword: Boolean) {
-            activeInstance?.handleAccessibilityEvent(kind, appName, detail, isPassword)
+        fun onFailedUnlockAttempt(context: Context) {
+            val svc = activeInstance
+            if (svc != null && svc.isArmed) {
+                svc.handleFailedPassword()
+            }
+        }
+
+        fun hasUsageStatsAccess(context: Context): Boolean {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            }
+            return mode == AppOpsManager.MODE_ALLOWED
         }
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var sensorManager: SensorManager
     private lateinit var powerManager: PowerManager
+    private lateinit var usageStatsManager: UsageStatsManager
     private lateinit var cameraCapture: BackgroundCameraCapture
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeCameraLabel = "Câmera frontal"
+    private val launcherPackages = HashSet<String>()
 
+    @Volatile
     private var isArmed = false
     private var isUsingRawAccel = false
     private val gravity = FloatArray(3)
@@ -69,10 +92,13 @@ class WatchdogService : Service(), SensorEventListener {
     private var sessionStartMs = 0L
     private var sessionEvents = 0
     private var sessionPhotos = 0
+    private var failedPasswords = 0
     private var firstActivityMs: Long? = null
     private var lastActivityMs: Long? = null
     private var lastMotionLogMs = 0L
     private var lastPhotoMs = 0L
+    private var lastUsageQueryMs = 0L
+    private var lastForegroundPkg = ""
     private val triggersSeen = LinkedHashSet<String>()
     private val appsSeen = LinkedHashSet<String>()
     private val isCapturing = AtomicBoolean(false)
@@ -85,7 +111,6 @@ class WatchdogService : Service(), SensorEventListener {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> {
                     recordEvent(now, "Tela acesa", null, WatchdogNarrator.describeScreenOn(now))
-                    // Pequeno atraso de 350ms evita conflito com desbloqueio facial logo ao acender a tela
                     handler.postDelayed({ triggerPhotoCapture(System.currentTimeMillis(), allowRetry = true) }, 350L)
                 }
                 Intent.ACTION_USER_PRESENT -> {
@@ -93,6 +118,16 @@ class WatchdogService : Service(), SensorEventListener {
                     handler.postDelayed({ triggerPhotoCapture(System.currentTimeMillis(), allowRetry = true) }, 250L)
                 }
             }
+        }
+    }
+
+    private val usagePollRunnable = object : Runnable {
+        override fun run() {
+            if (!isArmed) return
+            if (powerManager.isInteractive && hasUsageStatsAccess(this@WatchdogService)) {
+                pollOpenedApps()
+            }
+            handler.postDelayed(this, USAGE_POLL_MS)
         }
     }
 
@@ -116,8 +151,10 @@ class WatchdogService : Service(), SensorEventListener {
         activeInstance = this
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         cameraCapture = BackgroundCameraCapture(this)
         activeCameraLabel = cameraCapture.detectPreferredCamera()?.label ?: "Sem câmera"
+        cacheLauncherPackages()
         createNotificationChannel()
     }
 
@@ -136,8 +173,19 @@ class WatchdogService : Service(), SensorEventListener {
         return START_STICKY
     }
 
+    private fun cacheLauncherPackages() {
+        launcherPackages.clear()
+        try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            resolved.forEach { it.activityInfo?.packageName?.let { pkg -> launcherPackages.add(pkg) } }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startWatchdog(graceSeconds: Int) {
         handler.removeCallbacks(countdownRunnable)
+        handler.removeCallbacks(usagePollRunnable)
         isArmed = false
 
         val notif = buildNotification("Preparando monitoramento...")
@@ -158,13 +206,17 @@ class WatchdogService : Service(), SensorEventListener {
     }
 
     private fun armMonitoring() {
-        sessionStartMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        sessionStartMs = now
         sessionEvents = 0
         sessionPhotos = 0
+        failedPasswords = 0
         firstActivityMs = null
         lastActivityMs = null
         lastMotionLogMs = 0L
         lastPhotoMs = 0L
+        lastUsageQueryMs = now
+        lastForegroundPkg = packageName
         triggersSeen.clear()
         appsSeen.clear()
         gravityInitialized = false
@@ -187,34 +239,72 @@ class WatchdogService : Service(), SensorEventListener {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
-            // RECEIVER_EXPORTED garante entrega dos broadcasts de tela em todos os Android 13/14/15
             ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
             receiverRegistered = true
         }
 
+        handler.postDelayed(usagePollRunnable, USAGE_POLL_MS)
+
         WatchdogStore.updateState(WatchdogSnapshot(WatchdogState.MONITORING, 0, activeCameraLabel))
-        updateNotification("Monitoramento ativo em segundo plano")
+        updateNotification("Proteção ativa em segundo plano")
         WatchdogStore.appendLog(this, WatchdogNarrator.describeStart(sessionStartMs, activeCameraLabel))
     }
 
-    private fun handleAccessibilityEvent(kind: String, appName: String, detail: String, isPassword: Boolean) {
-        if (!isArmed) return
+    private fun handleFailedPassword() {
         val now = System.currentTimeMillis()
-        val line = when (kind) {
-            "app" -> WatchdogNarrator.describeAppOpened(now, appName)
-            "click" -> WatchdogNarrator.describeClick(now, appName, detail)
-            "scroll" -> WatchdogNarrator.describeScroll(now, appName)
-            "type" -> WatchdogNarrator.describeTyping(now, appName, detail, isPassword)
-            else -> return
+        failedPasswords++
+        recordEvent(now, "Senha incorreta", null, WatchdogNarrator.describeFailedPassword(now))
+        // Tenta foto imediatamente (ignorando cooldown normal de movimento para nao perder o rosto de quem errou a senha)
+        lastPhotoMs = 0L
+        triggerPhotoCapture(now, allowRetry = true)
+    }
+
+    private fun pollOpenedApps() {
+        val now = System.currentTimeMillis()
+        val start = if (lastUsageQueryMs > 0L) lastUsageQueryMs else now - USAGE_POLL_MS
+        lastUsageQueryMs = now
+
+        try {
+            val events = usageStatsManager.queryEvents(start, now)
+            val event = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                val isForegroundEvent =
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) ||
+                        @Suppress("DEPRECATION")
+                        (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND)
+
+                if (!isForegroundEvent) continue
+
+                val pkg = event.packageName.orEmpty()
+                if (pkg.isEmpty() ||
+                    pkg == packageName ||
+                    pkg == "com.android.systemui" ||
+                    pkg in launcherPackages ||
+                    pkg == lastForegroundPkg
+                ) {
+                    continue
+                }
+
+                lastForegroundPkg = pkg
+                val appLabel = resolveAppLabel(pkg)
+                val ts = if (event.timeStamp > 0L) event.timeStamp else now
+                recordEvent(ts, "Abertura de app", appLabel, WatchdogNarrator.describeAppOpened(ts, appLabel))
+                triggerPhotoCapture(System.currentTimeMillis(), allowRetry = false)
+            }
+        } catch (_: Exception) {
         }
-        val triggerLabel = when (kind) {
-            "app" -> "Abertura de app"
-            "click" -> "Toque na tela"
-            "scroll" -> "Rolagem de tela"
-            else -> "Digitação"
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        return try {
+            val ai = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(ai).toString()
+        } catch (_: PackageManager.NameNotFoundException) {
+            pkg.substringAfterLast('.')
+        } catch (_: Exception) {
+            pkg
         }
-        recordEvent(now, triggerLabel, appName, line)
-        triggerPhotoCapture(now, allowRetry = false)
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -320,6 +410,7 @@ class WatchdogService : Service(), SensorEventListener {
                 endedAtMs = System.currentTimeMillis(),
                 totalEvents = sessionEvents,
                 totalPhotos = sessionPhotos,
+                failedPasswords = failedPasswords,
                 firstActivityMs = firstActivityMs,
                 lastActivityMs = lastActivityMs,
                 triggersSeen = triggersSeen.toList(),
@@ -370,7 +461,7 @@ class WatchdogService : Service(), SensorEventListener {
             "Phone Watchdog",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Mantém o monitoramento físico e a câmera ativos em segundo plano"
+            description = "Mantém a proteção anti-intrusão ativa em segundo plano"
         }
         nm.createNotificationChannel(channel)
     }
